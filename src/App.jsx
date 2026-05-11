@@ -16,7 +16,7 @@ import { Toaster, toast } from 'sonner';
 import {
   LayoutDashboard, Package, Settings2, Search, Sparkles, RefreshCw, Tag,
   AlertCircle, ChevronRight, ExternalLink, CheckCircle2, XCircle,
-  Image as ImageIcon, Lock, Activity, ArrowLeftRight,
+  Image as ImageIcon, Lock, Activity, ArrowLeftRight, FileText, AlertTriangle,
 } from 'lucide-react';
 
 import {
@@ -60,6 +60,38 @@ async function loadProductsFromDB(storeId) {
     const data = await res.json();
     all.push(...(data.products || []));
     if (!data.hasMore) return { products: all, meta: data.meta };
+    offset += 2000;
+  }
+}
+
+async function loadContentPages(storeId) {
+  const all = [];
+  let offset = 0;
+  let typeCounts = [];
+  while (true) {
+    const res = await fetch(`/api/content-pages?store=${storeId}&offset=${offset}&limit=2000`, { credentials: 'include' });
+    if (res.status === 401) throw new Error('Unauthorized');
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    all.push(...(data.pages || []));
+    typeCounts = data.typeCounts || typeCounts;
+    if (!data.hasMore) return { pages: all, typeCounts };
+    offset += 2000;
+  }
+}
+
+async function loadUrlAudit(storeId) {
+  const all = [];
+  let offset = 0;
+  let statusCounts = [];
+  while (true) {
+    const res = await fetch(`/api/url-audit?store=${storeId}&offset=${offset}&limit=2000`, { credentials: 'include' });
+    if (res.status === 401) throw new Error('Unauthorized');
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    all.push(...(data.urls || []));
+    statusCounts = data.statusCounts || statusCounts;
+    if (!data.hasMore) return { urls: all, statusCounts };
     offset += 2000;
   }
 }
@@ -230,6 +262,8 @@ function Sidebar({ view, setView, store, onLogout }) {
   const items = [
     { id: 'dashboard', label: 'Dashboard',  icon: LayoutDashboard },
     { id: 'products',  label: 'Products',   icon: Package },
+    { id: 'content',   label: 'Content',    icon: FileText },
+    { id: 'issues',    label: 'Issues',     icon: AlertTriangle },
     { id: 'settings',  label: 'Settings',   icon: Settings2 },
   ];
   return (
@@ -747,6 +781,310 @@ function RewriteResult({ type, data }) {
 }
 
 // ─────────────────────────────────────────────────────────────────
+// Content pages
+// ─────────────────────────────────────────────────────────────────
+
+const PAGE_TYPE_META = {
+  journal:   { label: 'Journal',     icon: '📰', color: '#60a5fa' },
+  help:      { label: 'Help / FAQ',   icon: '❓', color: '#a78bfa' },
+  policy:    { label: 'Policy / Legal', icon: '⚖️', color: '#94a3b8' },
+  service:   { label: 'Service',      icon: '🧰', color: '#22c55e' },
+  brand:     { label: 'Brand Story',  icon: '✦', color: C.a },
+  marketing: { label: 'Marketing',    icon: '📣', color: '#f59e0b' },
+  category:  { label: 'Category Hub', icon: '🗂', color: '#2dd4bf' },
+  unknown:   { label: 'Unknown',      icon: '·',  color: C.tm },
+};
+
+function ContentView({ store }) {
+  const [pages, setPages] = useState([]);
+  const [typeCounts, setTypeCounts] = useState([]);
+  const [filter, setFilter] = useState('all');
+  const [q, setQ] = useState('');
+  const [loading, setLoading] = useState(false);
+  const [selected, setSelected] = useState(null);
+
+  const reload = useCallback(async () => {
+    setLoading(true);
+    try {
+      const { pages, typeCounts } = await loadContentPages(store.id);
+      setPages(pages); setTypeCounts(typeCounts);
+    } catch (e) {
+      toast.error(e.message);
+    } finally { setLoading(false); }
+  }, [store.id]);
+
+  useEffect(() => { reload(); }, [reload]);
+
+  const filtered = useMemo(() => {
+    const ql = q.toLowerCase();
+    return pages.filter(p => {
+      if (filter !== 'all' && p.page_type !== filter) return false;
+      if (!ql) return true;
+      return (p.title || '').toLowerCase().includes(ql)
+          || (p.description || '').toLowerCase().includes(ql)
+          || (p.url || '').toLowerCase().includes(ql);
+    });
+  }, [pages, filter, q]);
+
+  if (selected) {
+    return <ContentDetail page={selected} onBack={() => setSelected(null)} />;
+  }
+
+  return (
+    <div style={{ padding: 32, maxWidth: 1280, margin: '0 auto' }}>
+      <h1 style={{ margin: 0, fontSize: 24, fontWeight: 600 }}>Content pages</h1>
+      <div style={{ color: C.tm, fontSize: 13, marginTop: 4, marginBottom: 20 }}>
+        {filtered.length} of {pages.length} showing
+        {loading && <span style={{ marginLeft: 8 }}><Spinner size={11} /> loading…</span>}
+      </div>
+
+      <div style={{ position: 'relative', marginBottom: 16 }}>
+        <Search size={14} style={{ position: 'absolute', left: 10, top: 11, color: C.tm }} />
+        <input
+          placeholder="Search title, description, URL…"
+          value={q} onChange={e => setQ(e.target.value)}
+          style={{ width: '100%', padding: '9px 12px 9px 32px', background: C.input, border: `1px solid ${C.b}`, borderRadius: 6, color: C.t, fontSize: 13 }}
+        />
+      </div>
+
+      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 20 }}>
+        <button onClick={() => setFilter('all')}
+          style={chipStyle(filter === 'all', C.a)}>
+          ✨ All ({pages.length})
+        </button>
+        {typeCounts.map(tc => {
+          const meta = PAGE_TYPE_META[tc.page_type] || PAGE_TYPE_META.unknown;
+          const active = filter === tc.page_type;
+          return (
+            <button key={tc.page_type} onClick={() => setFilter(tc.page_type)} style={chipStyle(active, meta.color)}>
+              <span style={{ marginRight: 4 }}>{meta.icon}</span>{meta.label} <span style={{ opacity: 0.6 }}>({tc.count})</span>
+            </button>
+          );
+        })}
+      </div>
+
+      {filtered.length === 0 ? (
+        <div style={{ background: C.card, border: `1px dashed ${C.b}`, borderRadius: 10, padding: 40, textAlign: 'center', color: C.tm }}>
+          {pages.length === 0 ? 'No content pages scraped yet — re-scrape with the new schema deployed.' : 'No content pages match the current filters.'}
+        </div>
+      ) : (
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill,minmax(320px,1fr))', gap: 14 }}>
+          {filtered.map(p => <ContentCard key={p.url} page={p} onClick={() => setSelected(p)} />)}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function chipStyle(active, color) {
+  return {
+    padding: '5px 10px', borderRadius: 14, fontSize: 12,
+    background: active ? color + '22' : C.hover,
+    color: active ? color : C.tm,
+    border: `1px solid ${active ? color + '88' : C.b}`,
+    cursor: 'pointer', fontWeight: active ? 600 : 500,
+  };
+}
+
+function ContentCard({ page, onClick }) {
+  const meta = PAGE_TYPE_META[page.page_type] || PAGE_TYPE_META.unknown;
+  return (
+    <button onClick={onClick} style={{
+      background: C.card, border: `1px solid ${C.b}`, borderRadius: 10, padding: 0,
+      cursor: 'pointer', textAlign: 'left', overflow: 'hidden', display: 'flex', flexDirection: 'column',
+    }}>
+      {page.primary_image ? (
+        <div style={{ aspectRatio: '16 / 9', background: C.bl, overflow: 'hidden' }}>
+          <img src={page.primary_image} alt={page.title || ''}
+            style={{ width: '100%', height: '100%', objectFit: 'cover' }}
+            onError={e => { e.currentTarget.style.display = 'none'; }} />
+        </div>
+      ) : null}
+      <div style={{ padding: 12, flex: 1, display: 'flex', flexDirection: 'column', gap: 6 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+          <span style={{ fontSize: 11, color: meta.color, fontWeight: 600 }}>{meta.icon} {meta.label}</span>
+        </div>
+        <div style={{ fontSize: 13, fontWeight: 600, lineHeight: 1.3, color: C.t }}>{page.title || page.url}</div>
+        {page.description && (
+          <div style={{ fontSize: 11, color: C.tm, lineHeight: 1.4 }}>
+            {page.description.length > 140 ? page.description.slice(0, 140) + '…' : page.description}
+          </div>
+        )}
+        <div style={{ fontFamily: M, fontSize: 9, color: C.td, marginTop: 'auto' }}>{page.url}</div>
+      </div>
+    </button>
+  );
+}
+
+function ContentDetail({ page, onBack }) {
+  const meta = PAGE_TYPE_META[page.page_type] || PAGE_TYPE_META.unknown;
+  return (
+    <div style={{ padding: 32, maxWidth: 960, margin: '0 auto' }}>
+      <button onClick={onBack} style={{ background: 'transparent', border: 'none', color: C.tm, fontSize: 13, cursor: 'pointer', marginBottom: 16, display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+        <ChevronRight size={14} style={{ transform: 'rotate(180deg)' }} /> Back to content
+      </button>
+
+      <div style={{ display: 'inline-block', padding: '4px 10px', borderRadius: 14, background: meta.color + '22', color: meta.color, fontSize: 11, fontWeight: 600, marginBottom: 12 }}>
+        {meta.icon} {meta.label}
+      </div>
+      <h1 style={{ fontSize: 24, fontWeight: 600, margin: '0 0 4px' }}>{page.title || page.url}</h1>
+      <a href={page.url} target="_blank" rel="noreferrer" style={{ color: C.a, fontSize: 12, fontFamily: M, textDecoration: 'none' }}>
+        {page.url} <ExternalLink size={11} style={{ display: 'inline' }} />
+      </a>
+
+      {page.primary_image && (
+        <div style={{ marginTop: 16, borderRadius: 10, overflow: 'hidden', border: `1px solid ${C.b}` }}>
+          <img src={page.primary_image} alt={page.title || ''} style={{ width: '100%', display: 'block' }}
+            onError={e => { e.currentTarget.style.display = 'none'; }} />
+        </div>
+      )}
+
+      {page.description && (
+        <Section title="Description">
+          <div style={{ fontSize: 14, color: C.t, lineHeight: 1.6 }}>{page.description}</div>
+        </Section>
+      )}
+
+      {page.body_text && (
+        <Section title="Body text (first 3,000 chars)">
+          <div style={{ fontSize: 13, color: C.t, lineHeight: 1.7, whiteSpace: 'pre-wrap' }}>{page.body_text}</div>
+        </Section>
+      )}
+    </div>
+  );
+}
+
+// ─────────────────────────────────────────────────────────────────
+// Issues (URL audit)
+// ─────────────────────────────────────────────────────────────────
+
+function IssuesView({ store }) {
+  const [urls, setUrls] = useState([]);
+  const [statusCounts, setStatusCounts] = useState([]);
+  const [filter, setFilter] = useState('all');
+  const [q, setQ] = useState('');
+  const [loading, setLoading] = useState(false);
+
+  const reload = useCallback(async () => {
+    setLoading(true);
+    try {
+      const { urls, statusCounts } = await loadUrlAudit(store.id);
+      setUrls(urls); setStatusCounts(statusCounts);
+    } catch (e) {
+      toast.error(e.message);
+    } finally { setLoading(false); }
+  }, [store.id]);
+
+  useEffect(() => { reload(); }, [reload]);
+
+  const filtered = useMemo(() => {
+    const ql = q.toLowerCase();
+    return urls.filter(u => {
+      if (filter !== 'all') {
+        if (filter === 'http_4xx' && !(u.status_code >= 400 && u.status_code < 500)) return false;
+        if (filter === 'http_5xx' && !(u.status_code >= 500 && u.status_code < 600)) return false;
+        if (filter === 'http_410' && u.status_code !== 410) return false;
+        if (filter === 'http_404' && u.status_code !== 404) return false;
+        if (filter === 'no_jsonld' && u.reason !== 'product_no_sku') return false;
+        if (filter === 'failed' && u.reason !== 'fetch_failed' && u.reason !== 'timeout') return false;
+      }
+      if (!ql) return true;
+      return (u.url || '').toLowerCase().includes(ql)
+          || (u.reason || '').toLowerCase().includes(ql)
+          || (u.error || '').toLowerCase().includes(ql);
+    });
+  }, [urls, filter, q]);
+
+  const total4xx = statusCounts.filter(s => s.status_code >= 400 && s.status_code < 500).reduce((a, b) => a + b.count, 0);
+  const total5xx = statusCounts.filter(s => s.status_code >= 500 && s.status_code < 600).reduce((a, b) => a + b.count, 0);
+  const total410 = statusCounts.filter(s => s.status_code === 410).reduce((a, b) => a + b.count, 0);
+  const total404 = statusCounts.filter(s => s.status_code === 404).reduce((a, b) => a + b.count, 0);
+
+  return (
+    <div style={{ padding: 32, maxWidth: 1280, margin: '0 auto' }}>
+      <h1 style={{ margin: 0, fontSize: 24, fontWeight: 600 }}>Issues</h1>
+      <div style={{ color: C.tm, fontSize: 13, marginTop: 4, marginBottom: 20 }}>
+        {urls.length} URLs in audit · review and redirect dead pages
+        {loading && <span style={{ marginLeft: 8 }}><Spinner size={11} /> loading…</span>}
+      </div>
+
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill,minmax(180px,1fr))', gap: 12, marginBottom: 20 }}>
+        <StatCard label="Total issues" value={urls.length} color={C.e} icon={AlertTriangle} />
+        <StatCard label="HTTP 410 Gone" value={total410} sub="discontinued products" color="#f59e0b" />
+        <StatCard label="HTTP 404"      value={total404} sub="missing pages" color={C.e} />
+        <StatCard label="HTTP 5xx"      value={total5xx} sub="server errors" color={C.e} />
+      </div>
+
+      <div style={{ position: 'relative', marginBottom: 12 }}>
+        <Search size={14} style={{ position: 'absolute', left: 10, top: 11, color: C.tm }} />
+        <input
+          placeholder="Search URL, reason, error…"
+          value={q} onChange={e => setQ(e.target.value)}
+          style={{ width: '100%', padding: '9px 12px 9px 32px', background: C.input, border: `1px solid ${C.b}`, borderRadius: 6, color: C.t, fontSize: 13 }}
+        />
+      </div>
+
+      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 16 }}>
+        {[
+          ['all', `All (${urls.length})`, C.tm],
+          ['http_410', `410 Gone (${total410})`, '#f59e0b'],
+          ['http_404', `404 Not Found (${total404})`, C.e],
+          ['http_4xx', `All 4xx (${total4xx})`, '#f59e0b'],
+          ['http_5xx', `5xx Server (${total5xx})`, C.e],
+          ['failed', 'Fetch failed', C.tm],
+        ].map(([id, label, color]) => (
+          <button key={id} onClick={() => setFilter(id)} style={chipStyle(filter === id, color)}>{label}</button>
+        ))}
+      </div>
+
+      {filtered.length === 0 ? (
+        <div style={{ background: C.card, border: `1px dashed ${C.b}`, borderRadius: 10, padding: 40, textAlign: 'center', color: C.tm }}>
+          {urls.length === 0 ? 'No issues yet — re-scrape with the new schema deployed.' : 'No URLs match the current filters.'}
+        </div>
+      ) : (
+        <div style={{ background: C.card, border: `1px solid ${C.b}`, borderRadius: 10, overflow: 'hidden' }}>
+          <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12 }}>
+            <thead style={{ background: C.bl }}>
+              <tr>
+                <th style={thStyle}>Status</th>
+                <th style={thStyle}>Reason</th>
+                <th style={{ ...thStyle, textAlign: 'left' }}>URL</th>
+                <th style={thStyle}>Last seen</th>
+              </tr>
+            </thead>
+            <tbody>
+              {filtered.slice(0, 500).map((u, i) => (
+                <tr key={u.url} style={{ borderTop: `1px solid ${C.bl}` }}>
+                  <td style={{ ...tdStyle, textAlign: 'center', fontWeight: 600,
+                    color: u.status_code >= 500 ? C.e : u.status_code === 410 ? '#f59e0b' : u.status_code >= 400 ? C.e : C.tm }}>
+                    {u.status_code ?? '—'}
+                  </td>
+                  <td style={{ ...tdStyle, textAlign: 'center', color: C.tm, fontFamily: M, fontSize: 11 }}>{u.reason || '—'}</td>
+                  <td style={{ ...tdStyle, fontFamily: M, fontSize: 11, color: C.t, wordBreak: 'break-all' }}>
+                    <a href={u.url} target="_blank" rel="noreferrer" style={{ color: C.t, textDecoration: 'none' }}>{u.url}</a>
+                  </td>
+                  <td style={{ ...tdStyle, textAlign: 'center', color: C.tm, fontSize: 11, whiteSpace: 'nowrap' }}>
+                    {u.last_seen ? new Date(u.last_seen).toLocaleDateString() : '—'}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          {filtered.length > 500 && (
+            <div style={{ padding: 12, textAlign: 'center', color: C.tm, fontSize: 11, borderTop: `1px solid ${C.bl}` }}>
+              showing first 500 of {filtered.length} — refine the filter to narrow down
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+const thStyle = { padding: '10px 12px', color: C.tm, fontWeight: 500, fontSize: 11, textTransform: 'uppercase', letterSpacing: 0.5, textAlign: 'center' };
+const tdStyle = { padding: '8px 12px' };
+
+// ─────────────────────────────────────────────────────────────────
 // Settings
 // ─────────────────────────────────────────────────────────────────
 
@@ -882,6 +1220,14 @@ export default function App() {
           ) : view === 'products' ? (
             <motion.div key="products" initial={{ opacity: 0, y: 4 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0 }}>
               <ProductsList store={store} products={products} onSelect={setSelected} />
+            </motion.div>
+          ) : view === 'content' ? (
+            <motion.div key="content" initial={{ opacity: 0, y: 4 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0 }}>
+              <ContentView store={store} />
+            </motion.div>
+          ) : view === 'issues' ? (
+            <motion.div key="issues" initial={{ opacity: 0, y: 4 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0 }}>
+              <IssuesView store={store} />
             </motion.div>
           ) : view === 'settings' ? (
             <motion.div key="settings" initial={{ opacity: 0, y: 4 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0 }}>

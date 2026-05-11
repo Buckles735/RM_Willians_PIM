@@ -364,6 +364,112 @@ export function parsePdp(html, url) {
   return product;
 }
 
+// ─── content page parser ────────────────────────────────────────────────
+// For pages that load with 200 OK but have no Product JSON-LD — brand stories,
+// journal entries, help docs, policy pages, category pages. We extract title,
+// description, body text, primary image, and a heuristic page_type.
+
+function metaContent(html, regex) {
+  const m = html.match(regex);
+  return m ? m[1].trim() : null;
+}
+
+export function classifyPageType(url, html = '') {
+  const u = (url || '').toLowerCase();
+  if (/\/journal\/|\/stories\/|\/news\/|\/blog\//.test(u)) return 'journal';
+  if (/\/help|\/faq|\/customer-service|\/contact/.test(u)) return 'help';
+  if (/\/legal|\/privacy|\/terms|\/policy|\/policies/.test(u)) return 'policy';
+  if (/\/returns|\/shipping|\/sizing|\/size-guide|\/care|\/repairs|\/repair/.test(u)) return 'service';
+  if (/\/about|\/heritage|\/our-craft|\/our-story|\/founder/.test(u)) return 'brand';
+  if (/\/gift-card|\/lookbook|\/campaign/.test(u)) return 'marketing';
+  // Single-segment .html with no other signals — likely a category or hub page.
+  try {
+    const path = new URL(u, 'https://x').pathname;
+    const stripped = path.replace(/^\//, '').replace(/\.html$/, '');
+    if (!stripped.includes('/') && stripped.length < 30) return 'category';
+  } catch {}
+  return 'unknown';
+}
+
+export function parseContentPage(html, url) {
+  const title = metaContent(html, /<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']/i)
+             || metaContent(html, /<meta[^>]+name=["']twitter:title["'][^>]+content=["']([^"']+)["']/i)
+             || metaContent(html, /<title[^>]*>([^<]+)<\/title>/i);
+
+  const description = metaContent(html, /<meta[^>]+property=["']og:description["'][^>]+content=["']([^"']+)["']/i)
+                   || metaContent(html, /<meta[^>]+name=["']description["'][^>]+content=["']([^"']+)["']/i);
+
+  const primary_image = metaContent(html, /<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i)
+                     || metaContent(html, /<meta[^>]+name=["']twitter:image["'][^>]+content=["']([^"']+)["']/i);
+
+  // Strip scripts and styles, then extract visible body text.
+  const body = html
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<nav[\s\S]*?<\/nav>/gi, ' ')
+    .replace(/<header[\s\S]*?<\/header>/gi, ' ')
+    .replace(/<footer[\s\S]*?<\/footer>/gi, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;/g, ' ')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 3000);
+
+  // Pull all OG/twitter images for a small gallery
+  const images = [];
+  const imgRe = /<meta[^>]+property=["']og:image(?::secure_url)?["'][^>]+content=["']([^"']+)["']/gi;
+  let m;
+  while ((m = imgRe.exec(html))) {
+    const src = m[1];
+    if (!images.some(i => i.src === src)) {
+      images.push({ src, alt: title || '', position: images.length });
+    }
+  }
+  if (primary_image && !images.some(i => i.src === primary_image)) {
+    images.unshift({ src: primary_image, alt: title || '', position: 0 });
+  }
+
+  return {
+    url,
+    title,
+    description,
+    body_text: body,
+    primary_image,
+    images,
+    page_type: classifyPageType(url, html),
+    scraped_at: new Date().toISOString(),
+  };
+}
+
+// Detect if HTML contains a Product JSON-LD blob without doing the full parse.
+// Used by the scrape orchestrator to route a URL to products vs content_pages.
+export function hasProductJsonLd(html) {
+  const re = /<script[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi;
+  let m;
+  while ((m = re.exec(html))) {
+    const raw = m[1].trim();
+    if (!raw) continue;
+    // Cheap string check before parsing — bails out on >99% of non-product blobs
+    if (!/"@type"\s*:\s*\[?\s*"[^"]*(?:[Pp]roduct)/.test(raw)) continue;
+    try {
+      const data = JSON.parse(raw.replace(/&quot;/g, '"').replace(/&amp;/g, '&'));
+      const stack = Array.isArray(data) ? [...data] : [data];
+      while (stack.length) {
+        const n = stack.pop();
+        if (!n || typeof n !== 'object') continue;
+        const types = Array.isArray(n['@type']) ? n['@type'] : (n['@type'] ? [n['@type']] : []);
+        if (types.some(t => String(t).toLowerCase() === 'product')) return true;
+        for (const v of Object.values(n)) if (v && typeof v === 'object') stack.push(v);
+      }
+    } catch { /* malformed JSON-LD — skip */ }
+  }
+  return false;
+}
+
 // ─── variation walk ─────────────────────────────────────────────────────
 
 function cartesian(map) {

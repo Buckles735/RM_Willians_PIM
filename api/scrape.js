@@ -13,6 +13,7 @@ import { getDb, withRetry } from './_db.js';
 import {
   discoverSitemap, crawlSitemap, filterProductUrls,
   parsePdp, fetchVariants, normaliseProduct,
+  hasProductJsonLd, parseContentPage,
 } from '../src/sfcc-scraper.js';
 import { classifyProduct } from '../src/constants.js';
 
@@ -29,18 +30,26 @@ const STORE_DOMAINS = {
 const BATCH_SIZE = Number(process.env.RMW_PIM_BATCH_SIZE || 3);
 const FETCH_VARIANTS = process.env.RMW_PIM_FETCH_VARIANTS !== '0'; // default on; set to '0' for fast first scrape
 
+// Returns { status, ok, html, error } — never throws on HTTP errors so the
+// orchestrator can route 410/404 responses to url_audit instead of treating
+// them as scrape failures.
 async function fetchPdp(storeId, urlOrPath) {
-  const path = urlOrPath.startsWith('http') ? new URL(urlOrPath).pathname : urlOrPath;
-  const target = `https://${STORE_DOMAINS[storeId]}${path}`;
-  const r = await fetch(target, {
-    headers: {
-      'User-Agent': 'RMW-PIM/0.1 (+contact@example.com)',
-      Accept: 'text/html,application/xhtml+xml',
-    },
-    signal: AbortSignal.timeout(15000),
-  });
-  if (!r.ok) throw new Error(`HTTP ${r.status} on ${path}`);
-  return r.text();
+  const u = urlOrPath.startsWith('http') ? new URL(urlOrPath) : null;
+  const pathQS = u ? u.pathname + u.search : urlOrPath;
+  const target = `https://${STORE_DOMAINS[storeId]}${pathQS}`;
+  try {
+    const r = await fetch(target, {
+      headers: {
+        'User-Agent': 'RMW-PIM/0.1 (+contact@example.com)',
+        Accept: 'text/html,application/xhtml+xml',
+      },
+      signal: AbortSignal.timeout(15000),
+    });
+    const html = await r.text();
+    return { status: r.status, ok: r.ok, html, error: null };
+  } catch (e) {
+    return { status: 0, ok: false, html: '', error: e.message };
+  }
 }
 
 export default async function handler(req, res) {
@@ -101,8 +110,10 @@ export default async function handler(req, res) {
       const sql = getDb();
 
       if (isFirst) {
-        await withRetry(() => sql`DELETE FROM products    WHERE store_id = ${store}`);
-        await withRetry(() => sql`DELETE FROM scrape_meta WHERE store_id = ${store}`);
+        await withRetry(() => sql`DELETE FROM products       WHERE store_id = ${store}`);
+        await withRetry(() => sql`DELETE FROM content_pages  WHERE store_id = ${store}`);
+        await withRetry(() => sql`DELETE FROM url_audit      WHERE store_id = ${store}`);
+        await withRetry(() => sql`DELETE FROM scrape_meta    WHERE store_id = ${store}`);
       }
 
       const batch = urls.slice(startIdx, startIdx + BATCH_SIZE);
@@ -111,44 +122,101 @@ export default async function handler(req, res) {
         return res.status(200).json({ phase: 'scrape', done: true, processed: startIdx, total: urls.length });
       }
 
-      let ok = 0, failed = 0;
+      let okProduct = 0, okContent = 0, dead = 0, failed = 0;
       const errors = [];
 
       for (const url of batch) {
-        try {
-          const html    = await fetchPdp(store, url);
-          const parsed  = parsePdp(html, url);
-          if (!parsed.master_sku) { failed++; errors.push({ url, err: 'no master sku' }); continue; }
+        const fetched = await fetchPdp(store, url);
 
-          let variants;
-          if (FETCH_VARIANTS) {
-            variants = await fetchVariants(store, parsed);
-          } else {
-            // Fast path — synthesise a single variant from the master record.
-            // Stock count is approximate (from JSON-LD availability). Enable
-            // RMW_PIM_FETCH_VARIANTS=1 for the full size × width matrix.
-            variants = [{
-              sku: parsed.master_sku, master_sku: parsed.master_sku,
-              size: null, color: null, width: null,
-              price: parsed.priceNum ?? null,
-              available: (parsed.availability || '').toLowerCase() === 'instock' ? 1 : 0,
-              availability_message: parsed.availability || null,
-            }];
-          }
-          const record = normaliseProduct(parsed, variants, store);
-          const dept     = classifyProduct(record);
-          record._ai_dept = dept;
-
-          const jsonStr = JSON.stringify(record);
+        // ── Branch A: HTTP failure (4xx/5xx/network) → url_audit ──
+        if (!fetched.ok) {
+          const reason = fetched.status
+            ? `http_${fetched.status}`
+            : (fetched.error?.includes('timeout') ? 'timeout' : 'fetch_failed');
           await withRetry(() => sql`
-            INSERT INTO products (master_sku, store_id, data, ai_dept)
-            VALUES (${record.master_sku}, ${store}, ${jsonStr}::jsonb, ${dept})
-            ON CONFLICT (master_sku, store_id) DO UPDATE SET
-              data       = EXCLUDED.data,
-              ai_dept    = EXCLUDED.ai_dept,
-              updated_at = NOW()
+            INSERT INTO url_audit (url, store_id, status_code, reason, error, last_seen)
+            VALUES (${url}, ${store}, ${fetched.status || null}, ${reason}, ${fetched.error || null}, NOW())
+            ON CONFLICT (url, store_id) DO UPDATE SET
+              status_code = EXCLUDED.status_code,
+              reason      = EXCLUDED.reason,
+              error       = EXCLUDED.error,
+              last_seen   = NOW()
           `);
-          ok++;
+          dead++;
+          continue;
+        }
+
+        // ── Branch B: 200 OK, has Product JSON-LD → products table ──
+        if (hasProductJsonLd(fetched.html)) {
+          try {
+            const parsed = parsePdp(fetched.html, url);
+            if (!parsed.master_sku) {
+              // Got 200 + Product JSON-LD but no SKU — log as audit oddity, not a hard failure
+              await withRetry(() => sql`
+                INSERT INTO url_audit (url, store_id, status_code, reason, last_seen)
+                VALUES (${url}, ${store}, 200, 'product_no_sku', NOW())
+                ON CONFLICT (url, store_id) DO UPDATE SET reason = EXCLUDED.reason, last_seen = NOW()
+              `);
+              failed++;
+              errors.push({ url, err: 'product without sku' });
+              continue;
+            }
+
+            let variants;
+            if (FETCH_VARIANTS) {
+              variants = await fetchVariants(store, parsed);
+            } else {
+              variants = [{
+                sku: parsed.master_sku, master_sku: parsed.master_sku,
+                size: null, color: null, width: null,
+                price: parsed.priceNum ?? null,
+                available: (parsed.availability || '').toLowerCase() === 'instock' ? 1 : 0,
+                availability_message: parsed.availability || null,
+              }];
+            }
+            const record = normaliseProduct(parsed, variants, store);
+            const dept = classifyProduct(record);
+            record._ai_dept = dept;
+
+            const jsonStr = JSON.stringify(record);
+            await withRetry(() => sql`
+              INSERT INTO products (master_sku, store_id, data, ai_dept)
+              VALUES (${record.master_sku}, ${store}, ${jsonStr}::jsonb, ${dept})
+              ON CONFLICT (master_sku, store_id) DO UPDATE SET
+                data       = EXCLUDED.data,
+                ai_dept    = EXCLUDED.ai_dept,
+                updated_at = NOW()
+            `);
+            okProduct++;
+            continue;
+          } catch (err) {
+            failed++;
+            errors.push({ url, err: err.message });
+            continue;
+          }
+        }
+
+        // ── Branch C: 200 OK, no Product JSON-LD → content_pages table ──
+        try {
+          const content = parseContentPage(fetched.html, url);
+          const jsonStr = JSON.stringify(content);
+          await withRetry(() => sql`
+            INSERT INTO content_pages
+              (url, store_id, title, description, body_text, primary_image, page_type, data)
+            VALUES
+              (${url}, ${store}, ${content.title || null}, ${content.description || null},
+               ${content.body_text || null}, ${content.primary_image || null},
+               ${content.page_type || 'unknown'}, ${jsonStr}::jsonb)
+            ON CONFLICT (url, store_id) DO UPDATE SET
+              title         = EXCLUDED.title,
+              description   = EXCLUDED.description,
+              body_text     = EXCLUDED.body_text,
+              primary_image = EXCLUDED.primary_image,
+              page_type     = EXCLUDED.page_type,
+              data          = EXCLUDED.data,
+              updated_at    = NOW()
+          `);
+          okContent++;
         } catch (err) {
           failed++;
           errors.push({ url, err: err.message });
@@ -156,12 +224,17 @@ export default async function handler(req, res) {
       }
 
       const nextIdx = startIdx + batch.length;
+      const ok = okProduct + okContent;
       return res.status(200).json({
         phase: 'scrape',
         done:  nextIdx >= urls.length,
         processed: nextIdx,
         total: urls.length,
         ok, failed, errors,
+        // Per-bucket breakdown so the UI can show "200 products, 150 content, 50 dead"
+        ok_product: okProduct,
+        ok_content: okContent,
+        dead,
         store,
       });
     }
