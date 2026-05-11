@@ -361,6 +361,49 @@ export function parsePdp(html, url) {
     }
   }
 
+  // SKU-matched fallback: scan ALL src/data-src/srcset/content attributes for
+  // any URL containing the master SKU. RMW's image CDN names files after the
+  // SKU (e.g. B550K_DDW01_1.jpg) so this is a near-perfect heuristic for the
+  // older PDP shape that lacks both JSON-LD image and og:image meta.
+  if (product.master_sku) {
+    const escaped = product.master_sku.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const skuImgRe = new RegExp(
+      `["']?(?:src|data-src|data-original|content|href)["']?\\s*=\\s*["']` +
+      `([^"']*${escaped}[^"']*\\.(?:jpe?g|png|webp|avif|gif))(?:\\?[^"']*)?["']`,
+      'gi'
+    );
+    let m;
+    while ((m = skuImgRe.exec(html)) && product.images.length < 12) {
+      let src = m[1];
+      if (src.startsWith('//')) src = 'https:' + src;
+      else if (src.startsWith('/')) {
+        try { src = new URL(src, url).toString(); } catch { /* skip */ }
+      }
+      if (src && !src.startsWith('data:') && !product.images.some(i => i.src === src)) {
+        product.images.push({ src, alt: product.title || '', position: product.images.length });
+        product.primary_image = product.primary_image || src;
+      }
+    }
+
+    // Also walk <picture><source srcset="..."> — used for responsive images.
+    // We pick the first URL from each srcset (lowest density) for stability.
+    const srcsetRe = new RegExp(
+      `srcset\\s*=\\s*["']([^"']*${escaped}[^"']*)["']`, 'gi'
+    );
+    while ((m = srcsetRe.exec(html)) && product.images.length < 12) {
+      const first = m[1].trim().split(/[\s,]+/)[0];
+      let src = first;
+      if (src && src.startsWith('//')) src = 'https:' + src;
+      else if (src && src.startsWith('/')) {
+        try { src = new URL(src, url).toString(); } catch { /* skip */ }
+      }
+      if (src && !src.startsWith('data:') && !product.images.some(i => i.src === src)) {
+        product.images.push({ src, alt: product.title || '', position: product.images.length });
+        product.primary_image = product.primary_image || src;
+      }
+    }
+  }
+
   return product;
 }
 
