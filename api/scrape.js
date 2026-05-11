@@ -68,16 +68,19 @@ export default async function handler(req, res) {
       }
       const all = [];
       for await (const u of crawlSitemap(store, sitemapPath)) all.push(u);
-      // RMW uses SFCC SFRA's default URL shape: /{slug}.html
-      // Filter to URLs containing `.html` and exclude obvious non-product paths.
-      // False positives (category .html pages) get rejected by the PDP parser later.
+      // RMW has TWO valid product URL patterns:
+      //   /{slug}.html             — newer style (Comfort Craftsman)
+      //   /{slug}/{SKU}.html       — older style (Adelaide boot/B550K_DDW01)
+      // So we keep the broader .html filter and just exclude non-product
+      // content paths. The HTTP 410 dead URLs (e.g. /pocket-skirt/SK...) cost
+      // a single failed fetch each — cheap.
       const productUrls = filterProductUrls(all, ['.html'], [
         '/cart', '/account', '/search', '/login', '/checkout', '/order',
         '/wishlist', '/gift-card', '/store-locator', '/find-store',
         '/help', '/about', '/contact', '/customer-service', '/faq',
         '/blog/', '/news/', '/journal/', '/article/', '/stories/',
         '/legal/', '/privacy', '/terms', '/policy', '/policies',
-        '/sitemap', '/robots',
+        '/sitemap', '/robots', '/payment/', '/Footer_',
         '/returns', '/shipping', '/care', '/sizing', '/size-guide',
         '/gift-cards', '/repairs', '/repair',
       ]);

@@ -99,12 +99,27 @@ export async function* crawlSitemap(storeId, sitemapPath, maxDepth = 3) {
   }
 }
 
-export function filterProductUrls(urls, mustContain = ['/p/'], mustNotContain = ['/cart', '/account', '/search']) {
+// RMW's live catalogue uses a single-segment URL shape: /{slug}.html with
+// no subdirectory. Everything with a subdirectory before .html is either a
+// content page (/payment/Footer_payment.html) or a legacy product URL that
+// returns 410 Gone (/pocket-skirt/SK8650101.html). We default to enforcing
+// single-segment unless the caller opts out via allowSubdirectories=true.
+export function filterProductUrls(urls, mustContain = ['/p/'], mustNotContain = ['/cart', '/account', '/search'], opts = {}) {
+  const { singleSegmentHtmlOnly = false } = opts;
   const seen = new Set();
   const out = [];
   for (const u of urls) {
     if (mustContain.length && !mustContain.some(s => u.includes(s))) continue;
     if (mustNotContain.some(s => u.includes(s))) continue;
+    if (singleSegmentHtmlOnly) {
+      // Path must be exactly `/{slug}.html` — no subdirectories.
+      let pathname;
+      try { pathname = new URL(u, 'https://x').pathname; } catch { continue; }
+      // Strip leading slash, must contain no further slash, must end .html
+      const stripped = pathname.replace(/^\//, '');
+      if (stripped.includes('/')) continue;
+      if (!stripped.endsWith('.html')) continue;
+    }
     if (seen.has(u)) continue;
     seen.add(u);
     out.push(u);
@@ -260,6 +275,90 @@ export function parsePdp(html, url) {
 
   if (product.breadcrumbs.length >= 2) {
     product.primary_category = product.breadcrumbs[product.breadcrumbs.length - 2];
+  }
+
+  // ── Open Graph / Twitter / DOM fallbacks ──
+  // RMW's older `/{slug}/{SKU}.html` PDPs emit a thin JSON-LD block (sku +
+  // short description only) and put title, image, price, currency on the
+  // OG meta tags instead. Pull those when JSON-LD didn't cover them.
+  const metaContent = (regex) => {
+    const m = html.match(regex);
+    return m ? m[1].trim() : null;
+  };
+
+  if (!product.title) {
+    product.title = metaContent(/<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']/i)
+                 || metaContent(/<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:title["']/i)
+                 || metaContent(/<meta[^>]+name=["']twitter:title["'][^>]+content=["']([^"']+)["']/i)
+                 || metaContent(/<title[^>]*>([^<]+)<\/title>/i);
+  }
+
+  if (!product.description) {
+    product.description = metaContent(/<meta[^>]+property=["']og:description["'][^>]+content=["']([^"']+)["']/i)
+                       || metaContent(/<meta[^>]+name=["']description["'][^>]+content=["']([^"']+)["']/i);
+  }
+
+  if (!product.primary_image) {
+    const ogImg = metaContent(/<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i)
+               || metaContent(/<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:image["']/i)
+               || metaContent(/<meta[^>]+name=["']twitter:image["'][^>]+content=["']([^"']+)["']/i);
+    if (ogImg) {
+      product.primary_image = ogImg;
+      // Avoid duplicating if it's already in the gallery
+      if (!product.images.some(i => i.src === ogImg)) {
+        product.images.unshift({ src: ogImg, alt: product.title || '', position: 0 });
+      }
+    }
+  }
+
+  // Additional og:image entries (some sites emit multiple)
+  const ogImageRe = /<meta[^>]+property=["']og:image(?::secure_url)?["'][^>]+content=["']([^"']+)["']/gi;
+  let imgMatch;
+  while ((imgMatch = ogImageRe.exec(html))) {
+    const src = imgMatch[1];
+    if (!product.images.some(i => i.src === src)) {
+      product.images.push({ src, alt: product.title || '', position: product.images.length });
+    }
+  }
+
+  if (product.priceNum == null) {
+    const priceStr = metaContent(/<meta[^>]+property=["']product:price:amount["'][^>]+content=["']([^"']+)["']/i)
+                  || metaContent(/<meta[^>]+property=["']og:price:amount["'][^>]+content=["']([^"']+)["']/i)
+                  || metaContent(/<meta[^>]+itemprop=["']price["'][^>]+content=["']([^"']+)["']/i);
+    const price = toNumber(priceStr);
+    if (price != null) product.priceNum = price;
+  }
+
+  if (!product.currency) {
+    product.currency = metaContent(/<meta[^>]+property=["']product:price:currency["'][^>]+content=["']([^"']+)["']/i)
+                    || metaContent(/<meta[^>]+property=["']og:price:currency["'][^>]+content=["']([^"']+)["']/i)
+                    || metaContent(/<meta[^>]+itemprop=["']priceCurrency["'][^>]+content=["']([^"']+)["']/i);
+  }
+
+  if (!product.availability) {
+    const avail = metaContent(/<meta[^>]+property=["']product:availability["'][^>]+content=["']([^"']+)["']/i)
+               || metaContent(/<meta[^>]+property=["']og:availability["'][^>]+content=["']([^"']+)["']/i);
+    if (avail) {
+      // Normalise "in stock" → "InStock"
+      const a = avail.toLowerCase().replace(/[\s-]+/g, '');
+      if (a.includes('instock')) product.availability = 'InStock';
+      else if (a.includes('outofstock') || a.includes('discontinued')) product.availability = 'OutOfStock';
+      else product.availability = avail;
+    }
+  }
+
+  // Last-ditch: scan the DOM for product gallery images. SFRA tends to use
+  // class names containing "product-image" or data attrs like data-image-src.
+  if (!product.primary_image) {
+    const imgRe = /<img[^>]+(?:class=["'][^"']*(?:product[-_]?image|primary[-_]?image|hero[-_]?image)[^"']*["'][^>]*src|data-(?:image-)?src)=["']([^"']+)["']/gi;
+    let m;
+    while ((m = imgRe.exec(html)) && product.images.length < 6) {
+      const src = m[1];
+      if (src && !src.startsWith('data:') && !product.images.some(i => i.src === src)) {
+        product.images.push({ src, alt: product.title || '', position: product.images.length });
+        product.primary_image = product.primary_image || src;
+      }
+    }
   }
 
   return product;
