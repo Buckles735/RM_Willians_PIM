@@ -35,7 +35,17 @@ function originUrl(storeId, path) {
 
 // ─── sitemap ────────────────────────────────────────────────────────────
 
-const SITEMAP_CANDIDATES = ['/sitemap_index.xml', '/sitemap.xml', '/sitemap-1.xml'];
+// RMW serves its sitemap through an SFCC pipeline controller at
+// /Sitemap?lang=en_AU (capital S, no .xml extension, locale as query
+// param). We list the conventional .xml paths first as a generic
+// fallback, then the RMW-specific one.
+const SITEMAP_CANDIDATES = [
+  '/sitemap_index.xml',
+  '/sitemap.xml',
+  '/sitemap-1.xml',
+  '/Sitemap?lang=en_AU',
+  '/Sitemap',
+];
 
 export async function discoverSitemap(storeId) {
   for (const path of SITEMAP_CANDIDATES) {

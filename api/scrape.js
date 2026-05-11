@@ -68,7 +68,19 @@ export default async function handler(req, res) {
       }
       const all = [];
       for await (const u of crawlSitemap(store, sitemapPath)) all.push(u);
-      const productUrls = filterProductUrls(all);
+      // RMW uses SFCC SFRA's default URL shape: /{slug}.html
+      // Filter to URLs containing `.html` and exclude obvious non-product paths.
+      // False positives (category .html pages) get rejected by the PDP parser later.
+      const productUrls = filterProductUrls(all, ['.html'], [
+        '/cart', '/account', '/search', '/login', '/checkout', '/order',
+        '/wishlist', '/gift-card', '/store-locator', '/find-store',
+        '/help', '/about', '/contact', '/customer-service', '/faq',
+        '/blog/', '/news/', '/journal/', '/article/', '/stories/',
+        '/legal/', '/privacy', '/terms', '/policy', '/policies',
+        '/sitemap', '/robots',
+        '/returns', '/shipping', '/care', '/sizing', '/size-guide',
+        '/gift-cards', '/repairs', '/repair',
+      ]);
       return res.status(200).json({
         phase: 'discover',
         store,
