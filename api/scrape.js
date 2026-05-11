@@ -24,7 +24,10 @@ const STORE_DOMAINS = {
   au: 'www.rmwilliams.com.au',
 };
 
-const BATCH_SIZE = 5; // PDPs per request — keep small, each one fans out to many variation calls.
+// PDPs per request. Each one fans out to as many as a dozen variation calls,
+// so keep this conservative to stay inside Vercel's 60s Hobby-tier timeout.
+const BATCH_SIZE = Number(process.env.RMW_PIM_BATCH_SIZE || 3);
+const FETCH_VARIANTS = process.env.RMW_PIM_FETCH_VARIANTS !== '0'; // default on; set to '0' for fast first scrape
 
 async function fetchPdp(storeId, urlOrPath) {
   const path = urlOrPath.startsWith('http') ? new URL(urlOrPath).pathname : urlOrPath;
@@ -102,8 +105,22 @@ export default async function handler(req, res) {
           const parsed  = parsePdp(html, url);
           if (!parsed.master_sku) { failed++; errors.push({ url, err: 'no master sku' }); continue; }
 
-          const variants = await fetchVariants(store, parsed);
-          const record   = normaliseProduct(parsed, variants, store);
+          let variants;
+          if (FETCH_VARIANTS) {
+            variants = await fetchVariants(store, parsed);
+          } else {
+            // Fast path — synthesise a single variant from the master record.
+            // Stock count is approximate (from JSON-LD availability). Enable
+            // RMW_PIM_FETCH_VARIANTS=1 for the full size × width matrix.
+            variants = [{
+              sku: parsed.master_sku, master_sku: parsed.master_sku,
+              size: null, color: null, width: null,
+              price: parsed.priceNum ?? null,
+              available: (parsed.availability || '').toLowerCase() === 'instock' ? 1 : 0,
+              availability_message: parsed.availability || null,
+            }];
+          }
+          const record = normaliseProduct(parsed, variants, store);
           const dept     = classifyProduct(record);
           record._ai_dept = dept;
 

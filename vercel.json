@@ -3,7 +3,7 @@
   "buildCommand": "npm run build",
   "outputDirectory": "dist",
   "functions": {
-    "api/scrape.js": { "maxDuration": 300 },
+    "api/scrape.js": { "maxDuration": 60 },
     "api/ai.js": { "maxDuration": 60 }
   },
   "rewrites": [
